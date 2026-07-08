@@ -1,0 +1,831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>DICOM Viewer — Phase 1</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dicomParser/1.8.21/dicomParser.min.js"></script>
+<style>
+  :root{
+    --bg:#0a0a0c;
+    --panel:#131316;
+    --panel-2:#1b1b20;
+    --line:#26262c;
+    --text:#e8e8ea;
+    --text-dim:#7a7a82;
+    --accent:#5eead4;      /* clinical cyan — active tool / primary readouts */
+    --accent-2:#fbbf24;    /* amber — measurement overlays, matches real PACS convention */
+    --danger:#f87171;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
+  html,body{
+    margin:0; height:100%; background:var(--bg); color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+    overflow:hidden; overscroll-behavior:none; touch-action:none;
+  }
+  .mono{font-family:ui-monospace,"SF Mono","Roboto Mono",Menlo,Consolas,monospace;}
+
+  #app{position:fixed; inset:0; display:flex; flex-direction:column;}
+
+  /* ---------- top bar ---------- */
+  #topbar{
+    height:44px; flex:0 0 auto; display:flex; align-items:center; justify-content:space-between;
+    padding:0 10px; background:var(--panel); border-bottom:1px solid var(--line);
+    font-size:11px; letter-spacing:.04em; text-transform:uppercase; color:var(--text-dim);
+  }
+  #topbar .brand{color:var(--text); font-weight:600;}
+  #topbar .brand span{color:var(--accent);}
+  #fileBtn{
+    background:var(--panel-2); color:var(--text); border:1px solid var(--line);
+    border-radius:6px; padding:6px 10px; font-size:11px; text-transform:uppercase;
+    letter-spacing:.04em; cursor:pointer;
+  }
+  #fileBtn:active{background:#242429;}
+  #fileInput{display:none;}
+
+  /* ---------- viewport ---------- */
+  #viewportWrap{position:relative; flex:1 1 auto; overflow:hidden; background:#000;}
+  #viewport{position:absolute; inset:0; overflow:hidden;}
+  #canvasWrap{position:absolute; top:0; left:0; transform-origin:0 0; will-change:transform;}
+  #dicomCanvas{display:block; image-rendering:auto;}
+  #overlaySvg{position:absolute; top:0; left:0; overflow:visible; pointer-events:none;}
+
+  #dropHint{
+    position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+    flex-direction:column; gap:10px; color:var(--text-dim); font-size:13px; pointer-events:none;
+    text-align:center; padding:0 30px;
+  }
+  #dropHint b{color:var(--text); font-weight:600;}
+
+  /* ---------- HUD corners ---------- */
+  .hud{
+    position:absolute; font-size:10.5px; line-height:1.55; color:var(--accent);
+    pointer-events:none; text-shadow:0 1px 2px rgba(0,0,0,.8); white-space:pre;
+  }
+  .hud .dim{color:var(--text-dim);}
+  #hudTL{top:8px; left:10px;}
+  #hudTR{top:8px; right:10px; text-align:right;}
+  #hudBL{bottom:8px; left:10px;}
+  #hudBR{bottom:8px; right:10px; text-align:right;}
+
+  /* ---------- slice slider ---------- */
+  #sliceRail{
+    position:absolute; right:8px; top:70px; bottom:120px; width:34px;
+    display:flex; flex-direction:column; align-items:center; gap:4px;
+  }
+  #sliceRail button{
+    width:30px; height:30px; border-radius:6px; border:1px solid var(--line);
+    background:rgba(19,19,22,.85); color:var(--text); font-size:14px; cursor:pointer;
+  }
+  #sliceTrack{
+    flex:1; width:4px; background:var(--line); border-radius:2px; position:relative; margin:2px 0;
+  }
+  #sliceThumb{
+    position:absolute; left:50%; transform:translate(-50%,-50%); width:16px; height:16px;
+    border-radius:50%; background:var(--accent); box-shadow:0 0 0 3px rgba(94,234,212,.15);
+  }
+
+  /* ---------- bottom toolbar ---------- */
+  #toolbar{
+    flex:0 0 auto; background:var(--panel); border-top:1px solid var(--line);
+    padding:8px 8px calc(8px + env(safe-area-inset-bottom)) 8px;
+    display:flex; gap:6px; overflow-x:auto;
+  }
+  .tool{
+    flex:1 0 auto; min-width:58px; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:3px; padding:7px 4px; border-radius:10px; border:1px solid transparent;
+    background:transparent; color:var(--text-dim); cursor:pointer; font-size:9.5px;
+    letter-spacing:.03em; text-transform:uppercase;
+  }
+  .tool svg{width:19px; height:19px;}
+  .tool.active{background:rgba(94,234,212,.1); border-color:rgba(94,234,212,.35); color:var(--accent);}
+  .tool:active{background:var(--panel-2);}
+
+  /* ---------- W/L panel ---------- */
+  #wlPanel{
+    position:absolute; left:10px; bottom:8px; background:rgba(19,19,22,.9);
+    border:1px solid var(--line); border-radius:10px; padding:8px 10px; width:190px;
+    display:none; pointer-events:auto;
+  }
+  #wlPanel.show{display:block;}
+  #wlPanel label{font-size:9.5px; color:var(--text-dim); text-transform:uppercase; letter-spacing:.04em;}
+  #wlPanel .row{display:flex; align-items:center; gap:8px; margin:5px 0;}
+  #wlPanel input[type=range]{flex:1; accent-color:var(--accent);}
+  #wlPanel .val{font-size:10.5px; width:38px; text-align:right; color:var(--accent);}
+
+  /* ---------- measurement list (collapsible) ---------- */
+  #measPanel{
+    position:absolute; top:44px; left:0; right:0; max-height:0; overflow:hidden;
+    background:rgba(19,19,22,.95); border-bottom:1px solid var(--line);
+    transition:max-height .2s ease; pointer-events:auto;
+  }
+  #measPanel.show{max-height:140px; overflow-y:auto;}
+  .measRow{
+    display:flex; justify-content:space-between; align-items:center; padding:7px 12px;
+    border-bottom:1px solid var(--line); font-size:11.5px;
+  }
+  .measRow .tag{color:var(--accent-2); font-weight:600; margin-right:6px;}
+  .measRow button{background:none; border:none; color:var(--text-dim); font-size:16px; cursor:pointer;}
+  #measEmpty{padding:12px; font-size:11px; color:var(--text-dim); text-align:center;}
+
+  #toast{
+    position:absolute; left:50%; top:52px; transform:translateX(-50%) translateY(-8px);
+    background:rgba(19,19,22,.95); border:1px solid var(--line); color:var(--text);
+    padding:8px 14px; border-radius:8px; font-size:12px; opacity:0; pointer-events:none;
+    transition:opacity .2s ease, transform .2s ease; z-index:50; max-width:80%; text-align:center;
+  }
+  #toast.show{opacity:1; transform:translateX(-50%) translateY(0);}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <div id="topbar">
+    <div class="brand">MSK<span>VIEWER</span> · phase 1</div>
+    <div style="display:flex; align-items:center; gap:8px;">
+      <span id="libStatus" class="mono"></span>
+      <button id="fileBtn">Load DICOM</button>
+      <input id="fileInput" type="file" accept=".dcm,application/dicom" multiple>
+    </div>
+  </div>
+
+  <div id="viewportWrap">
+    <div id="measPanel">
+      <div id="measEmpty">No measurements yet — select Distance or Angle to add one</div>
+    </div>
+
+    <div id="viewport">
+      <div id="canvasWrap">
+        <canvas id="dicomCanvas"></canvas>
+        <svg id="overlaySvg"></svg>
+      </div>
+      <div id="dropHint"><b>Demo dataset loaded</b>Tap “Load DICOM” to open real .dcm slices,<br>or use the tools below on the sample MSK knee volume.</div>
+    </div>
+
+    <div class="hud" id="hudTL"></div>
+    <div class="hud" id="hudTR"></div>
+    <div class="hud" id="hudBL"></div>
+    <div class="hud" id="hudBR"></div>
+
+    <div id="sliceRail">
+      <button id="sliceUp">▲</button>
+      <div id="sliceTrack"><div id="sliceThumb"></div></div>
+      <button id="sliceDown">▼</button>
+    </div>
+
+    <div id="wlPanel">
+      <label>Window Width</label>
+      <div class="row"><input type="range" id="wwSlider" min="1" max="4000" step="1"><span class="val" id="wwVal"></span></div>
+      <label>Window Center</label>
+      <div class="row"><input type="range" id="wcSlider" min="-1000" max="4000" step="1"><span class="val" id="wcVal"></span></div>
+    </div>
+
+    <div id="toast"></div>
+  </div>
+
+  <div id="toolbar">
+    <button class="tool active" data-tool="pan">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2v20M2 12h20M6 6l-4 6 4 6M18 6l4 6-4 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Pan/Zoom
+    </button>
+    <button class="tool" data-tool="wl">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg>
+      Window
+    </button>
+    <button class="tool" data-tool="distance">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 17 17 4M4 12v5h5M17 4h-5v5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Distance
+    </button>
+    <button class="tool" data-tool="angle">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 19 19 19 5 5" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 19a6 6 0 0 1 2-4.4" stroke-linecap="round"/></svg>
+      Angle
+    </button>
+    <button class="tool" id="invertBtn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 3v18" /></svg>
+      Invert
+    </button>
+    <button class="tool" id="measListBtn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10" stroke-linecap="round"/></svg>
+      List
+    </button>
+    <button class="tool" id="resetBtn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 12a9 9 0 1 1 3 6.7M3 12v6h6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Reset
+    </button>
+  </div>
+
+</div>
+
+<script>
+(function(){
+  "use strict";
+
+  /* ============================================================
+     STATE
+  ============================================================ */
+  const state = {
+    series: [],          // array of slice objects
+    sliceIndex: 0,
+    zoom: 1,
+    panX: 0, panY: 0,
+    ww: 1, wc: 1,
+    invert: false,
+    tool: 'pan',
+    pointers: new Map(), // active pointer tracking for pinch/pan
+    prevPinch: null,     // {dist, midX, midY}
+    lastSingle: null,    // {x,y} for single-pointer drag
+    pendingMeasure: null,// in-progress measurement points (image space)
+    measurements: [],    // finalized measurements
+    dragMode: null,      // 'pan' | 'wl' | null — resolved per gesture
+    cursorImg: null       // last cursor position in image space, for HUD readout
+  };
+
+  const els = {
+    canvas: document.getElementById('dicomCanvas'),
+    canvasWrap: document.getElementById('canvasWrap'),
+    viewport: document.getElementById('viewport'),
+    overlay: document.getElementById('overlaySvg'),
+    dropHint: document.getElementById('dropHint'),
+    hudTL: document.getElementById('hudTL'),
+    hudTR: document.getElementById('hudTR'),
+    hudBL: document.getElementById('hudBL'),
+    hudBR: document.getElementById('hudBR'),
+    toast: document.getElementById('toast'),
+    wlPanel: document.getElementById('wlPanel'),
+    wwSlider: document.getElementById('wwSlider'),
+    wcSlider: document.getElementById('wcSlider'),
+    wwVal: document.getElementById('wwVal'),
+    wcVal: document.getElementById('wcVal'),
+    sliceThumb: document.getElementById('sliceThumb'),
+    sliceTrack: document.getElementById('sliceTrack'),
+    measPanel: document.getElementById('measPanel'),
+    fileInput: document.getElementById('fileInput'),
+    fileBtn: document.getElementById('fileBtn'),
+    libStatus: document.getElementById('libStatus'),
+  };
+  const ctx = els.canvas.getContext('2d', { willReadFrequently:true });
+
+  function toast(msg, ms=2200){
+    els.toast.textContent = msg;
+    els.toast.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(()=>els.toast.classList.remove('show'), ms);
+  }
+
+  /* ============================================================
+     SYNTHETIC DEMO VOLUME — cheap value-noise, MSK knee-ish
+  ============================================================ */
+  function hashNoise(x,y){
+    const v = Math.sin(x*12.9898 + y*78.233)*43758.5453;
+    return v - Math.floor(v);
+  }
+  function smoothNoise(x,y){
+    const xi=Math.floor(x), yi=Math.floor(y), xf=x-xi, yf=y-yi;
+    const a=hashNoise(xi,yi), b=hashNoise(xi+1,yi), c=hashNoise(xi,yi+1), d=hashNoise(xi+1,yi+1);
+    const u=xf*xf*(3-2*xf), v=yf*yf*(3-2*yf);
+    return a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v;
+  }
+  function fractalNoise(x,y){
+    let val=0, amp=1, freq=1, norm=0;
+    for(let o=0;o<4;o++){ val+=smoothNoise(x*freq,y*freq)*amp; norm+=amp; amp*=0.5; freq*=2.1; }
+    return val/norm;
+  }
+
+  function buildDemoVolume(numSlices=48, size=320){
+    const slices = [];
+    for(let s=0; s<numSlices; s++){
+      const t = s/(numSlices-1); // 0..1 through stack
+      const data = new Uint16Array(size*size);
+      // femur (upper) and tibia (lower) condyle centers drift together through the stack
+      const jointGap = 10 + 14*Math.sin(t*Math.PI); // widest mid-stack
+      const cx = size*0.52 + 18*Math.sin(t*Math.PI*2)*0.3;
+      const femCy = size*0.40 - jointGap*0.4;
+      const tibCy = size*0.62 + jointGap*0.4;
+      const femR = 78 - 10*Math.abs(t-0.5)*2;
+      const tibR = 70 - 8*Math.abs(t-0.5)*2;
+
+      for(let y=0;y<size;y++){
+        for(let x=0;x<size;x++){
+          const idx = y*size+x;
+          let val = 60 + fractalNoise(x*0.06,y*0.06)*90; // background soft tissue
+          const nX = x*0.05, nY = y*0.05;
+
+          [[femCy,femR],[tibCy,tibR]].forEach(([cy,R])=>{
+            const dx=x-cx, dy=y-cy, d=Math.sqrt(dx*dx+dy*dy);
+            if(d < R){
+              const rim = R - d;
+              if(rim < 6){ // cortical bone rim — bright
+                val = 3300 + fractalNoise(nX,nY)*300;
+              } else if(rim < 16){ // subchondral / cartilage-ish transition
+                val = 1900 + fractalNoise(nX,nY)*400;
+              } else { // marrow — mid-bright, textured
+                val = 1200 + fractalNoise(nX+10,nY+10)*500;
+              }
+            }
+          });
+
+          // soft tissue envelope fading outward
+          const dCenter = Math.hypot(x-size/2, y-size*0.52);
+          if(dCenter > size*0.46) val *= Math.max(0, 1 - (dCenter-size*0.46)/(size*0.08));
+
+          data[idx] = Math.max(0, Math.min(4095, Math.round(val)));
+        }
+      }
+      slices.push({
+        rows:size, cols:size, pixelData:data,
+        rescaleSlope:1, rescaleIntercept:0,
+        pixelSpacing:[0.35,0.35], // mm — typical MSK MRI in-plane res
+        windowCenter:1200, windowWidth:2400,
+        patientName:'DEMO^SAMPLE', patientId:'MSK-0001',
+        studyDesc:'MRI KNEE (SAMPLE, SYNTHETIC)', seriesDesc:'SAG PD FS',
+        instanceNumber:s+1, isDemo:true
+      });
+    }
+    return slices;
+  }
+
+  /* ============================================================
+     DICOM FILE PARSING (real files, via dicom-parser from cdnjs)
+  ============================================================ */
+  function tagStr(dataSet, tag){ return dataSet.string(tag); }
+
+  function parseDicomArrayBuffer(arrayBuffer, filename){
+    const byteArray = new Uint8Array(arrayBuffer);
+    const dataSet = window.dicomParser.parseDicom(byteArray);
+
+    const rows = dataSet.uint16('x00280010');
+    const cols = dataSet.uint16('x00280011');
+    const bitsAllocated = dataSet.uint16('x00280100') || 16;
+    const pixelRep = dataSet.uint16('x00280103') || 0; // 0=unsigned,1=signed
+    const slope = parseFloat(dataSet.string('x00281053')) || 1;
+    const intercept = parseFloat(dataSet.string('x00281052')) || 0;
+    let wc = parseFloat((dataSet.string('x00281050')||'').split('\\')[0]);
+    let ww = parseFloat((dataSet.string('x00281051')||'').split('\\')[0]);
+    const spacingStr = dataSet.string('x00280030');
+    let pixelSpacing = [1,1];
+    if(spacingStr){ const parts = spacingStr.split('\\').map(Number); if(parts.length===2) pixelSpacing=parts; }
+
+    const pdElement = dataSet.elements.x7fe00010;
+    if(!pdElement) throw new Error('No pixel data element found');
+    let pixelData;
+    if(bitsAllocated === 16){
+      pixelData = pixelRep === 1
+        ? new Int16Array(dataSet.byteArray.buffer, pdElement.dataOffset, pdElement.length/2)
+        : new Uint16Array(dataSet.byteArray.buffer, pdElement.dataOffset, pdElement.length/2);
+    } else {
+      pixelData = new Uint8Array(dataSet.byteArray.buffer, pdElement.dataOffset, pdElement.length);
+    }
+    // normalize to a plain Uint16-range copy for consistent rendering pipeline
+    const norm = new Uint16Array(rows*cols);
+    let min=Infinity, max=-Infinity;
+    for(let i=0;i<pixelData.length;i++){ const v=pixelData[i]; if(v<min)min=v; if(v>max)max=v; }
+    const offset = min < 0 ? -min : 0;
+    for(let i=0;i<pixelData.length;i++){ norm[i] = pixelData[i] + offset; }
+    if(isNaN(wc)) wc = (max-min)/2 + offset;
+    if(isNaN(ww)) ww = (max-min) || 1;
+
+    return {
+      rows, cols, pixelData:norm,
+      rescaleSlope:slope, rescaleIntercept:intercept,
+      pixelSpacing, windowCenter:wc+offset*0, windowWidth:ww,
+      patientName:(dataSet.string('x00100010')||'ANONYMOUS').replace(/\^/g,' ').trim(),
+      patientId:dataSet.string('x00100020')||'—',
+      studyDesc:dataSet.string('x00081030')||'—',
+      seriesDesc:dataSet.string('x0008103e')||'—',
+      instanceNumber:parseInt(dataSet.string('x00200013')||'0',10),
+      filename, isDemo:false
+    };
+  }
+
+  async function loadFiles(fileList){
+    const files = Array.from(fileList);
+    const loaded = [];
+    for(const f of files){
+      try{
+        const buf = await f.arrayBuffer();
+        loaded.push(parseDicomArrayBuffer(buf, f.name));
+      }catch(err){
+        toast(`Skipped ${f.name}: ${err.message}`, 3200);
+      }
+    }
+    if(loaded.length === 0){ toast('No valid DICOM files loaded'); return; }
+    loaded.sort((a,b)=>(a.instanceNumber||0)-(b.instanceNumber||0));
+    state.series = loaded;
+    state.sliceIndex = 0;
+    els.dropHint.style.display = 'none';
+    initForSlice(true);
+    toast(`Loaded ${loaded.length} slice${loaded.length>1?'s':''}`);
+  }
+
+  /* ============================================================
+     RENDERING
+  ============================================================ */
+  function currentSlice(){ return state.series[state.sliceIndex]; }
+
+  function initForSlice(resetView){
+    const s = currentSlice();
+    if(!s) return;
+    els.canvas.width = s.cols;
+    els.canvas.height = s.rows;
+    state.ww = s.windowWidth;
+    state.wc = s.windowCenter;
+    els.wwSlider.max = Math.max(4000, s.windowWidth*2);
+    els.wwSlider.value = state.ww;
+    els.wcSlider.value = state.wc;
+    if(resetView) fitToViewport();
+    drawImage();
+    updateHud();
+    syncWlPanel();
+    updateSliceThumb();
+  }
+
+  function fitToViewport(){
+    const s = currentSlice(); if(!s) return;
+    const vw = els.viewport.clientWidth, vh = els.viewport.clientHeight;
+    const scale = Math.min(vw/s.cols, vh/s.rows) * 0.94;
+    state.zoom = scale;
+    state.panX = (vw - s.cols*scale)/2;
+    state.panY = (vh - s.rows*scale)/2;
+    applyTransform();
+  }
+
+  function applyTransform(){
+    els.canvasWrap.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
+    els.overlay.style.transform = els.canvasWrap.style.transform;
+    const s = currentSlice();
+    if(s){ els.overlay.setAttribute('width', s.cols); els.overlay.setAttribute('height', s.rows); }
+  }
+
+  function drawImage(){
+    const s = currentSlice(); if(!s) return;
+    const {rows, cols, pixelData, rescaleSlope, rescaleIntercept} = s;
+    const imgData = ctx.createImageData(cols, rows);
+    const lowerBound = state.wc - state.ww/2;
+    const range = state.ww || 1;
+    for(let i=0;i<pixelData.length;i++){
+      const real = pixelData[i]*rescaleSlope + rescaleIntercept;
+      let norm = (real - lowerBound) / range;
+      norm = Math.max(0, Math.min(1, norm));
+      let g = Math.round(norm*255);
+      if(state.invert) g = 255-g;
+      const o = i*4;
+      imgData.data[o]=g; imgData.data[o+1]=g; imgData.data[o+2]=g; imgData.data[o+3]=255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  function updateHud(){
+    const s = currentSlice(); if(!s){ els.hudTL.textContent=''; els.hudTR.textContent=''; els.hudBL.textContent=''; els.hudBR.textContent=''; return; }
+    els.hudTL.textContent =
+`${s.patientName}
+ID ${s.patientId}
+${s.studyDesc}`;
+    els.hudTR.textContent =
+`WW ${Math.round(state.ww)}  WL ${Math.round(state.wc)}
+ZOOM ${(state.zoom*100).toFixed(0)}%
+SLICE ${state.sliceIndex+1}/${state.series.length}`;
+    els.hudBL.textContent =
+`${s.seriesDesc}
+PX SPACING ${s.pixelSpacing[0].toFixed(2)}×${s.pixelSpacing[1].toFixed(2)} mm
+TOOL ${state.tool.toUpperCase()}`;
+    updateCursorReadout();
+  }
+
+  function updateCursorReadout(){
+    const s = currentSlice();
+    if(!s || !state.cursorImg){ els.hudBR.textContent=''; return; }
+    const {x,y} = state.cursorImg;
+    let val = '—';
+    if(x>=0 && y>=0 && x<s.cols && y<s.rows){
+      const idx = Math.floor(y)*s.cols + Math.floor(x);
+      val = Math.round(s.pixelData[idx]*s.rescaleSlope + s.rescaleIntercept);
+    }
+    els.hudBR.textContent = `X ${Math.floor(x)}  Y ${Math.floor(y)}\nVALUE ${val}`;
+  }
+
+  function syncWlPanel(){
+    els.wwSlider.value = state.ww; els.wcSlider.value = state.wc;
+    els.wwVal.textContent = Math.round(state.ww);
+    els.wcVal.textContent = Math.round(state.wc);
+  }
+
+  function updateSliceThumb(){
+    const n = state.series.length;
+    if(n<=1){ els.sliceThumb.style.top='50%'; return; }
+    const pct = state.sliceIndex/(n-1);
+    els.sliceThumb.style.top = `${pct*100}%`;
+  }
+
+  /* ============================================================
+     COORDINATE HELPERS
+  ============================================================ */
+  function screenToImage(clientX, clientY){
+    const rect = els.viewport.getBoundingClientRect();
+    const sx = clientX - rect.left, sy = clientY - rect.top;
+    return { x:(sx - state.panX)/state.zoom, y:(sy - state.panY)/state.zoom };
+  }
+
+  /* ============================================================
+     MEASUREMENTS
+  ============================================================ */
+  function pxDist(p1,p2,spacing){
+    const dx=(p1.x-p2.x)*spacing[0], dy=(p1.y-p2.y)*spacing[1];
+    return Math.sqrt(dx*dx+dy*dy);
+  }
+  function angleDeg(a,vertex,b){
+    const v1 = {x:a.x-vertex.x, y:a.y-vertex.y};
+    const v2 = {x:b.x-vertex.x, y:b.y-vertex.y};
+    const dot = v1.x*v2.x+v1.y*v2.y;
+    const m1 = Math.hypot(v1.x,v1.y), m2 = Math.hypot(v2.x,v2.y);
+    if(m1===0||m2===0) return 0;
+    let ang = Math.acos(Math.max(-1,Math.min(1,dot/(m1*m2)))) * 180/Math.PI;
+    return ang;
+  }
+
+  function handleMeasureTap(imgPt){
+    if(!state.pendingMeasure){
+      state.pendingMeasure = { type: state.tool, points:[imgPt] };
+    } else {
+      state.pendingMeasure.points.push(imgPt);
+    }
+    const needed = state.pendingMeasure.type === 'distance' ? 2 : 3;
+    if(state.pendingMeasure.points.length >= needed){
+      finalizeMeasurement(state.pendingMeasure);
+      state.pendingMeasure = null;
+    }
+    renderOverlay();
+  }
+
+  function finalizeMeasurement(m){
+    const s = currentSlice();
+    let label;
+    if(m.type === 'distance'){
+      const mm = pxDist(m.points[0], m.points[1], s.pixelSpacing);
+      label = `${mm.toFixed(1)} mm`;
+    } else {
+      const deg = angleDeg(m.points[0], m.points[1], m.points[2]);
+      label = `${deg.toFixed(1)}°`;
+    }
+    state.measurements.push({ ...m, label, id:Date.now()+Math.random(), sliceIndex:state.sliceIndex });
+    refreshMeasList();
+  }
+
+  function refreshMeasList(){
+    const panel = document.getElementById('measPanel');
+    const onSlice = state.measurements.filter(m=>m.sliceIndex===state.sliceIndex);
+    if(state.measurements.length===0){
+      panel.innerHTML = '<div id="measEmpty">No measurements yet — select Distance or Angle to add one</div>';
+      return;
+    }
+    panel.innerHTML = state.measurements.map(m=>`
+      <div class="measRow">
+        <span><span class="tag">${m.type==='distance'?'DIST':'ANG'}</span>${m.label} <span style="color:var(--text-dim)">· slice ${m.sliceIndex+1}</span></span>
+        <button data-id="${m.id}" class="delMeas">✕</button>
+      </div>`).join('');
+    panel.querySelectorAll('.delMeas').forEach(btn=>{
+      btn.addEventListener('click', (e)=>{
+        const id = e.target.getAttribute('data-id');
+        state.measurements = state.measurements.filter(m=>String(m.id)!==id);
+        refreshMeasList(); renderOverlay();
+      });
+    });
+  }
+
+  function renderOverlay(){
+    const svg = els.overlay;
+    svg.innerHTML = '';
+    const NS = 'http://www.w3.org/2000/svg';
+    const strokeW = Math.max(1, 1.5/state.zoom);
+    const r = Math.max(2, 3/state.zoom);
+
+    function drawPoint(p){
+      const c = document.createElementNS(NS,'circle');
+      c.setAttribute('cx',p.x); c.setAttribute('cy',p.y); c.setAttribute('r',r);
+      c.setAttribute('fill','var(--accent-2)');
+      svg.appendChild(c);
+    }
+    function drawLine(a,b){
+      const l = document.createElementNS(NS,'line');
+      l.setAttribute('x1',a.x); l.setAttribute('y1',a.y); l.setAttribute('x2',b.x); l.setAttribute('y2',b.y);
+      l.setAttribute('stroke','var(--accent-2)'); l.setAttribute('stroke-width',strokeW);
+      svg.appendChild(l);
+    }
+    function drawLabel(pos, text){
+      const t = document.createElementNS(NS,'text');
+      t.setAttribute('x', pos.x + 6/state.zoom); t.setAttribute('y', pos.y - 6/state.zoom);
+      t.setAttribute('fill', 'var(--accent-2)');
+      t.setAttribute('font-size', 12/state.zoom);
+      t.setAttribute('font-family','ui-monospace,monospace');
+      t.textContent = text;
+      svg.appendChild(t);
+    }
+
+    const onSlice = state.measurements.filter(m=>m.sliceIndex===state.sliceIndex);
+    onSlice.forEach(m=>{
+      if(m.type==='distance'){
+        drawLine(m.points[0], m.points[1]);
+        m.points.forEach(drawPoint);
+        const mid = {x:(m.points[0].x+m.points[1].x)/2, y:(m.points[0].y+m.points[1].y)/2};
+        drawLabel(mid, m.label);
+      } else {
+        drawLine(m.points[1], m.points[0]);
+        drawLine(m.points[1], m.points[2]);
+        m.points.forEach(drawPoint);
+        drawLabel(m.points[1], m.label);
+      }
+    });
+    if(state.pendingMeasure){
+      const pts = state.pendingMeasure.points;
+      pts.forEach(drawPoint);
+      if(pts.length===2) drawLine(pts[0],pts[1]);
+    }
+  }
+
+  /* ============================================================
+     POINTER / GESTURE HANDLING
+  ============================================================ */
+  function pinchInfo(){
+    const pts = Array.from(state.pointers.values());
+    const dx = pts[0].x-pts[1].x, dy = pts[0].y-pts[1].y;
+    return { dist: Math.hypot(dx,dy), midX:(pts[0].x+pts[1].x)/2, midY:(pts[0].y+pts[1].y)/2 };
+  }
+
+  els.viewport.addEventListener('pointerdown', (e)=>{
+    els.viewport.setPointerCapture(e.pointerId);
+    state.pointers.set(e.pointerId, {x:e.clientX, y:e.clientY});
+
+    if(state.pointers.size === 1){
+      if(state.tool === 'distance' || state.tool === 'angle'){
+        const imgPt = screenToImage(e.clientX, e.clientY);
+        handleMeasureTap(imgPt);
+      } else {
+        state.lastSingle = {x:e.clientX, y:e.clientY};
+        state.dragMode = state.tool === 'wl' ? 'wl' : 'pan';
+      }
+    } else if(state.pointers.size === 2){
+      state.dragMode = null; // pinch takes over regardless of tool
+      state.prevPinch = pinchInfo();
+    }
+  });
+
+  els.viewport.addEventListener('pointermove', (e)=>{
+    if(!state.pointers.has(e.pointerId)){
+      // still track cursor for HUD readout on hover (desktop)
+      state.cursorImg = screenToImage(e.clientX, e.clientY);
+      updateCursorReadout();
+      return;
+    }
+    state.pointers.set(e.pointerId, {x:e.clientX, y:e.clientY});
+    state.cursorImg = screenToImage(e.clientX, e.clientY);
+
+    if(state.pointers.size === 2){
+      const info = pinchInfo();
+      if(state.prevPinch){
+        const scaleFactor = info.dist / (state.prevPinch.dist || info.dist);
+        const newZoom = Math.max(0.05, Math.min(30, state.zoom*scaleFactor));
+        const imgPointX = (info.midX - state.panX)/state.zoom;
+        const imgPointY = (info.midY - state.panY)/state.zoom;
+        state.zoom = newZoom;
+        state.panX = info.midX - imgPointX*state.zoom;
+        state.panY = info.midY - imgPointY*state.zoom;
+        applyTransform();
+        updateHud();
+        renderOverlay();
+      }
+      state.prevPinch = info;
+    } else if(state.pointers.size === 1 && state.lastSingle){
+      const dx = e.clientX - state.lastSingle.x, dy = e.clientY - state.lastSingle.y;
+      if(state.dragMode === 'pan'){
+        state.panX += dx; state.panY += dy;
+        applyTransform();
+      } else if(state.dragMode === 'wl'){
+        state.ww = Math.max(1, state.ww + dx*4);
+        state.wc = state.wc - dy*4;
+        drawImage(); syncWlPanel(); updateHud();
+      }
+      state.lastSingle = {x:e.clientX, y:e.clientY};
+    }
+    updateCursorReadout();
+  });
+
+  function endPointer(e){
+    state.pointers.delete(e.pointerId);
+    if(state.pointers.size < 2) state.prevPinch = null;
+    if(state.pointers.size === 0){ state.lastSingle = null; state.dragMode = null; }
+  }
+  els.viewport.addEventListener('pointerup', endPointer);
+  els.viewport.addEventListener('pointercancel', endPointer);
+  els.viewport.addEventListener('pointerleave', (e)=>{ if(e.pointerType==='mouse'){ state.cursorImg=null; updateCursorReadout(); }});
+
+  // desktop wheel = zoom around cursor
+  els.viewport.addEventListener('wheel', (e)=>{
+    e.preventDefault();
+    const rect = els.viewport.getBoundingClientRect();
+    const mx = e.clientX-rect.left, my = e.clientY-rect.top;
+    const factor = e.deltaY < 0 ? 1.1 : 0.9;
+    const newZoom = Math.max(0.05, Math.min(30, state.zoom*factor));
+    const imgX = (mx-state.panX)/state.zoom, imgY = (my-state.panY)/state.zoom;
+    state.zoom = newZoom;
+    state.panX = mx-imgX*state.zoom; state.panY = my-imgY*state.zoom;
+    applyTransform(); updateHud(); renderOverlay();
+  }, {passive:false});
+
+  /* ============================================================
+     TOOLBAR
+  ============================================================ */
+  document.querySelectorAll('.tool[data-tool]').forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+      document.querySelectorAll('.tool[data-tool]').forEach(b=>b.classList.remove('active'));
+      btn.classList.add('active');
+      state.tool = btn.getAttribute('data-tool');
+      state.pendingMeasure = null;
+      els.wlPanel.classList.toggle('show', state.tool==='wl');
+      updateHud(); renderOverlay();
+    });
+  });
+
+  document.getElementById('invertBtn').addEventListener('click', (e)=>{
+    state.invert = !state.invert;
+    e.currentTarget.classList.toggle('active', state.invert);
+    drawImage();
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', ()=>{
+    const s = currentSlice(); if(!s) return;
+    state.ww = s.windowWidth; state.wc = s.windowCenter; state.invert=false;
+    document.getElementById('invertBtn').classList.remove('active');
+    fitToViewport(); drawImage(); updateHud(); syncWlPanel(); renderOverlay();
+  });
+
+  document.getElementById('measListBtn').addEventListener('click', (e)=>{
+    document.getElementById('measPanel').classList.toggle('show');
+    e.currentTarget.classList.toggle('active');
+  });
+
+  els.wwSlider.addEventListener('input', ()=>{ state.ww=+els.wwSlider.value; drawImage(); syncWlPanel(); updateHud(); });
+  els.wcSlider.addEventListener('input', ()=>{ state.wc=+els.wcSlider.value; drawImage(); syncWlPanel(); updateHud(); });
+
+  /* ============================================================
+     SLICE NAV
+  ============================================================ */
+  function goToSlice(i){
+    if(state.series.length===0) return;
+    state.sliceIndex = Math.max(0, Math.min(state.series.length-1, i));
+    const s = currentSlice();
+    els.canvas.width = s.cols; els.canvas.height = s.rows;
+    state.ww = state.ww; // keep current WW/WL across slices for comparability
+    drawImage(); updateHud(); updateSliceThumb(); renderOverlay();
+  }
+  document.getElementById('sliceUp').addEventListener('click', ()=>goToSlice(state.sliceIndex-1));
+  document.getElementById('sliceDown').addEventListener('click', ()=>goToSlice(state.sliceIndex+1));
+  document.addEventListener('keydown', (e)=>{
+    if(e.key==='ArrowUp') goToSlice(state.sliceIndex-1);
+    if(e.key==='ArrowDown') goToSlice(state.sliceIndex+1);
+  });
+
+  let trackDragging=false;
+  function trackToIndex(clientY){
+    const rect = els.sliceTrack.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (clientY-rect.top)/rect.height));
+    return Math.round(pct*(state.series.length-1));
+  }
+  els.sliceTrack.addEventListener('pointerdown', (e)=>{
+    trackDragging=true; els.sliceTrack.setPointerCapture(e.pointerId);
+    goToSlice(trackToIndex(e.clientY));
+  });
+  els.sliceTrack.addEventListener('pointermove', (e)=>{ if(trackDragging) goToSlice(trackToIndex(e.clientY)); });
+  els.sliceTrack.addEventListener('pointerup', ()=>trackDragging=false);
+
+  /* ============================================================
+     FILE LOADING
+  ============================================================ */
+  els.fileBtn.addEventListener('click', ()=>els.fileInput.click());
+  els.fileInput.addEventListener('change', (e)=>{
+    if(e.target.files.length) loadFiles(e.target.files);
+  });
+
+  /* ============================================================
+     INIT
+  ============================================================ */
+  window.addEventListener('resize', ()=>{ fitToViewport(); renderOverlay(); });
+
+  function boot(){
+    if(typeof window.dicomParser === 'undefined'){
+      els.libStatus.textContent = '⚠ offline (demo only)';
+      els.libStatus.style.color = 'var(--danger)';
+      els.fileBtn.title = 'DICOM parser failed to load from CDN — demo dataset still fully works';
+    } else {
+      els.libStatus.textContent = '';
+    }
+    state.series = buildDemoVolume();
+    state.sliceIndex = Math.floor(state.series.length/2);
+    initForSlice(true);
+    refreshMeasList();
+  }
+  // give the CDN script a brief moment to load before checking
+  setTimeout(boot, 150);
+
+})();
+</script>
+</body>
+</html>
